@@ -1,0 +1,14 @@
+{
+  "name": "pi-tui-incremental",
+  "version": "0.1.0",
+  "description": "Experimental virtualized transcript renderer for pi's fullscreen TUI.",
+  "keywords": ["pi-package"],
+  "type": "module",
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
