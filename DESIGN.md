@@ -179,7 +179,7 @@ interface SearchApi { query: string; version: number; matches: SearchLogicalMatc
 4. **窗口渲染控制器（`IncrementalController`）**
    - 结构同步 `syncStructure()`：比较 `chatContainer.children` 与 `blocks`，创建/回收 `HookBlock`，用 `blockByComponent` 复用已有块。
    - 块渲染 `ensureBlockLines(block, width)`：宽度变化或 `dirty` 时调用 `block.component.render(width)` 并缓存；渲染期间抑制钩子递归。
-   - 窗口构建 `buildTailWindow` / `buildWindowForAnchor` / `finalizeWindow`：按 `topAnchor` 向上下扩展到目标高度；`finalizeWindow` 生成 `WindowChildLines` 并赋给 `documentContainer.childLines`。
+   - 窗口构建 `buildTailWindow` / `buildWindowForAnchor` / `finalizeWindow`：按 `topAnchor` 向上下扩展到目标高度；`finalizeWindow` 生成 `WindowChildLines` 并赋给 `documentContainer.childLines`。锚点窗口必须满足两条上下文预算：锚点上方至少 `H` 行（`above >= H`）、锚点下方至少 `H` 行（`window.height - anchorRow >= H`，文档行数不足时以文档末尾为界）；只满足“总高度 >= 3H”是不够的（见 §7 第 12 条）。
    - 文档渲染 `renderDocument(width)`：每帧入口；检查宽度变化、同步结构、根据 `followingEnd` 或 `topAnchor` 构建窗口，设置 `scrollView.contentHeight = window.height`、当前本地 `currentScrollTop`，更新统计并返回 `window.childLines`；异常时 `restoreNative()` 并回退原生渲染。
    - 逻辑滚动坐标：`logicalTotalHeight`、`getPrefixHeight`、`anchorForLogicalRow`、`logicalTopOfAnchor`、`scrollByLines`、`scrollToLogical`、`scrollToStartLogical`、`scrollToEndLogical`；对外的 `scrollTop` 是逻辑文档行号，窗口内部 `currentScrollTop` 是窗口本地行号。
    - 布局更新 `handleUpdateLayout`：不再走原版 `ScrollView.updateLayout`，根据窗口高度/视口高度和当前本地偏移维护；视口高度变化或滚动接近窗口上下边缘时请求内容重建。
@@ -261,8 +261,11 @@ ScrollView.scrollBy / scrollTo / scrollToStart / scrollToEnd
 
 - 窗口内 `currentScrollTop` 的上限是 `maxLocal = window.height - viewportHeight`，它只代表“本窗口滚完了”，不代表文档到底；
 - `scrollByLines` 在 `targetLocal >= maxLocal` 时：
-  - 若 `window.endBlock >= blocks.length`（窗口已覆盖文档末尾）且非禁用 follow ⇒ 走 `scrollToEndLogical()`，把 `followingEnd` 置真并重建尾部窗口；
+  - 若已处于 `followingEnd`（窗口即尾部窗口、视口贴住窗口底）且方向向下 ⇒ 直接吞掉 delta（`return d`），既不动视口也不重建窗口；
   - 否则**必须继续走文档锚点（walk）**，用 `walkAnchorByLines` + `buildWindowForAnchor` 把窗口推到有下文的位置，禁止 clamp 后停在非尾部窗口底部；
+  - walk 落点若已越过“文档末尾可停的最顶一行”（`local > maxLocal2` 且 `window.endBlock >= blocks.length`），直接 `scrollToEndLogical()` 把视口钉在末尾并置 `followingEnd`，不能让 clamp 把锚点拉回原位（否则下一次滚动重复同一小步，视口永远推不动）；
+  - 窗口内分支先于 walk：`targetLocal <= maxLocal` 且（窗口覆盖末尾 或 未撞到窗口底）时只改本地偏移，`targetLocal === maxLocal` 且窗口覆盖末尾才置 `followingEnd`；
+- 锚点窗口的上下文预算：锚点块可能是数百行的大块（长回答、大工具输出），`buildWindowForAnchor` 必须保证锚点下方至少 `H` 行在窗口内，否则窗口底部止于锚点块末尾，`renderDocument` 的 clamp 会把视口顶端拉高到 `window.height - H`，形成“推不动”的循环；
 - 自愈兜底：任何一次窗口重建后（`renderDocument` / `handleUpdateLayout` 末尾）都调用 `syncFollowingFromWindow()`：当 `followEnd === true`、未被 `followSuppressedAtEnd` 抑制、`window.endBlock >= blocks.length` 且 `currentScrollTop === maxLocal` 时，把 `followingEnd`/`scrollView.followingEnd` 重新置真。这与原版 `ScrollView.updateLayout` 的“只置真、不置假”语义一致；
 - 后果：提示条（`↓ Jump to latest message`）只在“确实还有下文却不在跟随末尾”时出现。
 
@@ -329,6 +332,11 @@ ScrollView.scrollBy / scrollTo / scrollToStart / scrollToEnd
     - 踩坑：早期 `scrollByLines` 用 `window.endBlock >= blocks.length` 判断 `atDocEnd`，但滚到**非尾部窗口**底部时 `atDocEnd === false`，走 else 分支把 `followingEnd` 置假；此后没有任何路径重新评估（`renderDocument` 只按旧值建窗口，`handleUpdateLayout` else 分支还无条件置假），导致 `scrollView.followingEnd` 永久为 false，原版 composite 的 `↓ Jump to latest message` 条每帧都画在滚动区最后一行、挡住内容。
     - 原因：窗口底部 `maxLocal = window.height - viewportHeight` 是“窗口内位移上限”，与“文档是否到底”无关；把二者混用会让状态卡死。
     - 决策：触底且窗口未覆盖文档末尾时继续 walk 文档锚点；窗口重建后用 `syncFollowingFromWindow()` 按“已贴底 + 窗口覆盖末尾”自愈置真，不对半路滚动做任何强制跳转。
+12. **锚点窗口必须保证锚点上下各有 H 行上下文（否则滚轮会卡死）**
+    - 踩坑：`buildWindowForAnchor` 原本只按“窗口总高度 >= 3H”收集前序/后续块。当锚点块自身高度就 >= 3H（长回答、大工具输出、首条超长消息等）时，`after` 一个块都不收，窗口 = 锚点块本身、底部止于该块末尾；`renderDocument`/`handleUpdateLayout` 再把 `currentScrollTop` clamp 到 `window.height - H`（锚点行被拉高最多数百行），下一次滚动又从被 clamp 的位置取 `anchorAtLocal` → 走 3 行又被 clamp 回同一位置，**视口一格都推不动**，表现为“有时滚轮滚不到会话最下面”（是否能复现取决于滚动过程中锚点是否落进这类大块：从尾部窗口上移、再向下滚时命中概率很高）。
+    - 原因：视口顶端锚点的语义要求“锚点 = 视口首行”，因此窗口必须在锚点上方留 H 行（已有 `above >= H`）、下方也留 H 行；缺了下方的预算，`window.height - maxLocal = H` 这条等式会把锚点顶出可停范围，clamp 就成了必然且无法自愈（`syncFollowingFromWindow` 只修 `followingEnd`，不修位置）。
+    - 决策：`buildWindowForAnchor` 的 `after` 循环条件改为 `while ((total < targetTotal || total - anchorRow < H) && j < blocks.length)`，即“总高度够 3H”**且**“锚点下方至少 H 行”；同时补两条对称约束：已 `followingEnd` 时向下滚直接吞 delta 不做 walk；walk 落点越过末尾可停位置时 `scrollToEndLogical()` 饱和到底，而不是 clamp 后留在半路。
+    - 验证：用 fake controller（伪造 renderer/scrollView/documentContainer，`renderDocument` + `handleUpdateLayout` + 滚轮序列）对随机块高度做模糊测试：修复前 400 组随机高度中 124 组滚轮无法到底（如 `[300,2,1]`、`[120,1,8]`、`[5,1000,1]` 停在 `top=260/80/960` 且 `follow=false` 不再变化），修复后 0 组失败。
 
 ---
 

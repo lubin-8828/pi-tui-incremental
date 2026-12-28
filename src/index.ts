@@ -816,8 +816,13 @@ class IncrementalController {
 		const after: HookBlock[] = [];
 		let total = anchorLines.length;
 		for (const block of before) total += (block.lines?.length ?? 0);
+		// 锚点行是视口顶端，窗口必须保证它下方还有 H 行可见内容：锚点块自身可能高达数百行
+		// （长回答、大工具输出），只按 total >= 3H 收集会让锚点块独占整个窗口，窗口底部止于该块末尾，
+		// 于是 renderDocument 把 currentScrollTop clamp 回 window.height - H（锚点被拉高），
+		// 下一次滚动又从被 clamp 的位置重新出发 → 每次只推进 1 格再被拉回，滚轮永远到不了底部。
+		const anchorRow = above;
 		let j = anchorIdx + 1;
-		while (total < targetTotal && j < this.blocks.length) {
+		while ((total < targetTotal || total - anchorRow < H) && j < this.blocks.length) {
 			const block = this.blocks[j];
 			const lines = this.ensureBlockLines(block, width);
 			after.push(block);
@@ -1045,8 +1050,13 @@ class IncrementalController {
 		// “到底”以文档末尾为准，而不是窗口内位移上限 maxLocal：窗口只有 3×H 行，
 		// 撞到窗口底部时文档往往还有下文，必须继续走文档锚点，否则会被钉在非尾部窗口底部。
 		const atDocEnd = this.window.endBlock >= this.blocks.length;
+		// 已处于跟随末尾（窗口即尾部窗口、视口贴在窗口底）：向下滚不可能再移动，直接吞掉 delta。
+		// 不能落进下面的 walk 分支——那里会为了推进锚点重建窗口，在末尾反而多一次无谓重建。
+		if (this.followingEnd && d > 0) {
+			sv.currentScrollTop = maxLocal;
+			return d;
+		}
 		if (targetLocal >= 0 && targetLocal <= maxLocal && (atDocEnd || targetLocal < maxLocal)) {
-			if (this.followingEnd && d > 0) return d;
 			sv.currentScrollTop = targetLocal;
 			if (targetLocal === maxLocal && atDocEnd && sv.followEnd) {
 				this.followingEnd = true;
@@ -1088,6 +1098,12 @@ class IncrementalController {
 		const maxLocal2 = Math.max(0, this.window!.height - H);
 		const local = this.localRowOfAnchor(this.topAnchor) ?? 0;
 		sv.currentScrollTop = Math.max(0, Math.min(maxLocal2, local));
+		if (local > maxLocal2 && this.window!.endBlock >= this.blocks.length) {
+			// 走到的锚点已越过“文档末尾可停的最顶一行”（末尾剩余行不足一屏）：直接钉在文档末尾。
+			// 否则 clamp 会把锚点拉回原位，下一次滚动重复同一小步，视口再也推不动。
+			this.scrollToEndLogical();
+			return 0;
+		}
 		this.topAnchor = this.anchorAtLocal(sv.currentScrollTop);
 		this.requestContentRender();
 		return 0;
