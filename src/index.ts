@@ -936,6 +936,7 @@ class IncrementalController {
 				this.scrollView.contentHeight = this.window!.height;
 				this.scrollView.currentViewportHeight = H;
 			}
+			this.syncFollowingFromWindow();
 			this.stats.windowRebuilds++;
 			this.stats.windowBlocks = this.window!.entries.length;
 			this.stats.windowLines = this.window!.height;
@@ -1041,10 +1042,12 @@ class IncrementalController {
 		const localTop = this.followingEnd ? maxLocal : Math.max(0, Math.min(maxLocal, Number(sv.currentScrollTop) || 0));
 		const baseAnchor = this.anchorAtLocal(localTop);
 		const targetLocal = localTop + d;
-		if (targetLocal >= 0 && targetLocal <= maxLocal) {
+		// “到底”以文档末尾为准，而不是窗口内位移上限 maxLocal：窗口只有 3×H 行，
+		// 撞到窗口底部时文档往往还有下文，必须继续走文档锚点，否则会被钉在非尾部窗口底部。
+		const atDocEnd = this.window.endBlock >= this.blocks.length;
+		if (targetLocal >= 0 && targetLocal <= maxLocal && (atDocEnd || targetLocal < maxLocal)) {
 			if (this.followingEnd && d > 0) return d;
 			sv.currentScrollTop = targetLocal;
-			const atDocEnd = this.window.endBlock >= this.blocks.length;
 			if (targetLocal === maxLocal && atDocEnd && sv.followEnd) {
 				this.followingEnd = true;
 				sv.followingEnd = true;
@@ -1088,6 +1091,29 @@ class IncrementalController {
 		this.topAnchor = this.anchorAtLocal(sv.currentScrollTop);
 		this.requestContentRender();
 		return 0;
+	}
+
+	/**
+	 * 窗口重建后的 follow 自愈：只有“视口贴住窗口底部 + 窗口已覆盖文档末尾”才算真的到底。
+	 * 对齐原版 ScrollView.updateLayout 的“只置真、不置假”语义，
+	 * 避免 ↓ Jump to latest message 提示条在已经到底后常驻。
+	 */
+	syncFollowingFromWindow(): void {
+		const sv = this.scrollView;
+		const win = this.window;
+		if (this.disabled || !sv || !win) return;
+		if (sv.followEnd !== true || sv.followSuppressedAtEnd) return;
+		if (win.endBlock < this.blocks.length) return;
+		const H = this.effectiveViewportHeight();
+		const maxLocal = Math.max(0, win.height - H);
+		const local = Math.max(0, Math.min(maxLocal, Number(sv.currentScrollTop) || 0));
+		if (local !== maxLocal) return;
+		if (this.followingEnd && sv.followingEnd) return;
+		this.followingEnd = true;
+		sv.currentScrollTop = maxLocal;
+		sv.followingEnd = true;
+		sv.followSuppressedAtEnd = false;
+		this.topAnchor = this.anchorAtLocal(maxLocal);
 	}
 
 	// ---- logical scrollbar model (document-space heights approximate unrendered blocks) ----
@@ -1288,6 +1314,7 @@ class IncrementalController {
 			}
 		}
 		if (needsRebuild) this.requestContentRender();
+		this.syncFollowingFromWindow();
 	}
 
 	revealAnchor(anchor: TopAnchor, viewportOffsetRows: number): void {

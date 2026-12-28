@@ -257,6 +257,15 @@ ScrollView.scrollBy / scrollTo / scrollToStart / scrollToEnd
     -> 更新 scrollView.contentHeight/currentViewportHeight，标记滚动条活动并请求内容渲染
 ```
 
+**“到底”的判定必须以文档末尾为准，而不是窗口底部**（见 §7 第 11 条）：
+
+- 窗口内 `currentScrollTop` 的上限是 `maxLocal = window.height - viewportHeight`，它只代表“本窗口滚完了”，不代表文档到底；
+- `scrollByLines` 在 `targetLocal >= maxLocal` 时：
+  - 若 `window.endBlock >= blocks.length`（窗口已覆盖文档末尾）且非禁用 follow ⇒ 走 `scrollToEndLogical()`，把 `followingEnd` 置真并重建尾部窗口；
+  - 否则**必须继续走文档锚点（walk）**，用 `walkAnchorByLines` + `buildWindowForAnchor` 把窗口推到有下文的位置，禁止 clamp 后停在非尾部窗口底部；
+- 自愈兜底：任何一次窗口重建后（`renderDocument` / `handleUpdateLayout` 末尾）都调用 `syncFollowingFromWindow()`：当 `followEnd === true`、未被 `followSuppressedAtEnd` 抑制、`window.endBlock >= blocks.length` 且 `currentScrollTop === maxLocal` 时，把 `followingEnd`/`scrollView.followingEnd` 重新置真。这与原版 `ScrollView.updateLayout` 的“只置真、不置假”语义一致；
+- 后果：提示条（`↓ Jump to latest message`）只在“确实还有下文却不在跟随末尾”时出现。
+
 滚动条拖拽由 `handleScrollbarMouseEvent` 接管：命中轨道/滑块后按逻辑总高度计算目标 scrollTop 并调用 `scrollToLogical`。
 
 ### 6.5 搜索、复制、鼠标
@@ -316,6 +325,10 @@ ScrollView.scrollBy / scrollTo / scrollToStart / scrollToEnd
    - 原因：绿色窗口依赖 `TuiAltScreen` 的 layout/scroll/mouse/search/selection 结构；regular 模式下不承诺行为，直接回退原生渲染。
 10. **运行时能力检测与异常回退**
     - 找不到私有 Symbol、非 fullscreen、render 异常等情况均不强行启用；异常计数记录在 stats.fallbackErrors 并恢复原生渲染。原因：扩展依赖 pi 内部实现，升级可能变化，必须宁可不生效也不能拖垮 TUI。
+11. **`followingEnd` 只在窗口覆盖文档末尾时才算“到底”**
+    - 踩坑：早期 `scrollByLines` 用 `window.endBlock >= blocks.length` 判断 `atDocEnd`，但滚到**非尾部窗口**底部时 `atDocEnd === false`，走 else 分支把 `followingEnd` 置假；此后没有任何路径重新评估（`renderDocument` 只按旧值建窗口，`handleUpdateLayout` else 分支还无条件置假），导致 `scrollView.followingEnd` 永久为 false，原版 composite 的 `↓ Jump to latest message` 条每帧都画在滚动区最后一行、挡住内容。
+    - 原因：窗口底部 `maxLocal = window.height - viewportHeight` 是“窗口内位移上限”，与“文档是否到底”无关；把二者混用会让状态卡死。
+    - 决策：触底且窗口未覆盖文档末尾时继续 walk 文档锚点；窗口重建后用 `syncFollowingFromWindow()` 按“已贴底 + 窗口覆盖末尾”自愈置真，不对半路滚动做任何强制跳转。
 
 ---
 
